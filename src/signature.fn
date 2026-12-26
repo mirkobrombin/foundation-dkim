@@ -1,0 +1,240 @@
+package dkim
+
+import basex
+import octets
+import pubkey
+import sha2
+import std.text
+import vec
+
+// A signature of a message.
+struct Signature {
+    // Holds the domain that answers for the message.
+    Domain String
+    // Holds the name of its key.
+    Selector String
+    // Holds the user or part of the domain that signed, such as `@news.a.org`.
+    Identity String
+    // Holds the names of the signed headers, in small letters.
+    Headers vec.Vec<String>
+    // Holds when it was made, in seconds since 1970, if it says so.
+    Time Option<u64>
+    // Holds when it ends, if it does.
+    Expires Option<u64>
+    isEd bool
+    isRelaxedTop bool
+    isRelaxedBody bool
+    size Option<u64>
+    bodyHash octets.Octets
+    value octets.Octets
+    // Holds the header itself without the value of `b`.
+    raw octets.Octets
+
+    // Returns the name whose TXT record holds the key.
+    fn Place(self) String {
+        self.Selector + "._domainkey." + self.Domain
+    }
+}
+
+fn readSignature(field octets.Octets) Result<Signature, Error> {
+    const colon = field.Find(58, 0) else {
+        return .Err(.Damaged)
+    }
+    const read = readTags(field.Part(colon + 1, field.Len())) else {
+        return .Err(.Damaged)
+    }
+    if read.or("v", "") != "1" return .Err(.Damaged)
+    const method = lower(read.or("a", ""))
+    if method != "rsa-sha256" && method != "ed25519-sha256" {
+        return .Err(.Unsupported)
+    }
+    if !has(names(read.or("q", "dns/txt")), "dns/txt") {
+        return .Err(.Unsupported)
+    }
+    build(read, field, method == "ed25519-sha256")
+}
+
+fn build(
+    read tags,
+    field octets.Octets,
+    isEd bool
+) Result<Signature, Error> {
+    const domain = lower(read.or("d", ""))
+    const identity = joined(read.or("i", "@" + domain))
+    const headers = names(read.or("h", ""))
+    const made = numberOf(read, "t") else {
+        return .Err(.Damaged)
+    }
+    const ends = numberOf(read, "x") else {
+        return .Err(.Damaged)
+    }
+    const size = numberOf(read, "l") else {
+        return .Err(.Damaged)
+    }
+    const form = lower(read.or("c", "simple/simple"))
+    const top = formOf(form, false) else {
+        return .Err(.Unsupported)
+    }
+    const bottom = formOf(form, true) else {
+        return .Err(.Unsupported)
+    }
+    const out = Signature {
+        Domain = domain
+        Selector = read.or("s", "")
+        Identity = identity
+        Headers = headers
+        Time = made
+        Expires = ends
+        isEd = isEd
+        isRelaxedTop = top
+        isRelaxedBody = bottom
+        size = size
+        bodyHash = bytesOf(read.or("bh", ""))
+        value = bytesOf(read.or("b", ""))
+        raw = withoutValue(field)
+    }
+    if !isComplete(out) return .Err(.Damaged)
+    .Ok(out)
+}
+
+// Reads which form a part has: the headers before the slash and the body after
+// it, which is simple when it is missing.
+fn formOf(value String, isBody bool) Option<bool> {
+    const data = octets.FromText(value)
+    var part = octets.New()
+    const slash = data.Find(47, 0) else {
+        if isBody return .Some(false)
+        return isRelaxed(value)
+    }
+    if isBody {
+        part = data.Part(slash + 1, data.Len())
+    } else {
+        part = data.Part(0, slash)
+    }
+    isRelaxed(textOf(part))
+}
+
+fn isRelaxed(value String) Option<bool> {
+    if value == "relaxed" return .Some(true)
+    if value == "simple" return .Some(false)
+    .None
+}
+
+fn bytesOf(value String) octets.Octets {
+    const out = basex.Decode(joined(value), .Base64) else {
+        return octets.New()
+    }
+    out
+}
+
+fn isComplete(one Signature) bool {
+    if text.IsEmpty(one.Domain) || text.IsEmpty(one.Selector) return false
+    if one.bodyHash.Len() != 32 || one.value.IsEmpty() return false
+    // Who wrote the message must always be signed.
+    if !has(one.Headers, "from") return false
+    const host = hostOf(one.Identity) else {
+        return false
+    }
+    text.Equal(host, one.Domain) || text.EndsWith(host, "." + one.Domain)
+}
+
+// Returns what follows the last at sign, in small letters.
+fn hostOf(identity String) Option<String> {
+    const data = octets.FromText(identity)
+    var at = data.Len()
+    while at > 0 {
+        at -= 1
+        if data.At(at) == 64 {
+            return .Some(lower(textOf(data.Part(at + 1, data.Len()))))
+        }
+    }
+    .None
+}
+
+fn endOfTag(field octets.Octets, start usize) usize {
+    const end = field.Find(59, start) else {
+        return field.Len()
+    }
+    end
+}
+
+// Drops the value of `b`, which cannot sign itself.
+fn withoutValue(field octets.Octets) octets.Octets {
+    const colon = field.Find(58, 0) else {
+        return field.Copy()
+    }
+    var start = colon + 1
+    while start < field.Len() {
+        const end = endOfTag(field, start)
+        const middle = field.Find(61, start) else {
+            return field.Copy()
+        }
+        if text.Equal(textOf(trimmed(field.Part(start, middle))), "b") {
+            var out = field.Part(0, middle + 1)
+            out.AddPart(field, end, field.Len())
+            return out
+        }
+        start = end + 1
+    }
+    field.Copy()
+}
+
+// Returns the bytes that the key signs: the headers and then the signature.
+fn signedPart(mail Mail, one Signature) octets.Octets {
+    var out = mail.chosen(one.Headers, one.isRelaxedTop)
+    out.Add(headerForm(one.raw, one.isRelaxedTop))
+    out
+}
+
+fn digest(data octets.Octets) octets.Octets {
+    octets.FromBytes(sha2.Sum(.SHA256, data.Bytes()))
+}
+
+fn isBodySame(mail Mail, one Signature) Result<bool, Error> {
+    const body = bodyForm(mail.body, one.isRelaxedBody)
+    const size = one.size else {
+        return .Ok(digest(body).Equal(one.bodyHash))
+    }
+    if size > u64.From(body.Len()) return .Err(.Damaged)
+    if size < u64.From(body.Len()) return .Err(.Partial)
+    .Ok(digest(body).Equal(one.bodyHash))
+}
+
+fn isOver(one Signature, now u64) bool {
+    const end = one.Expires else {
+        return false
+    }
+    end <= now
+}
+
+// Checks a signature of a message. `record` is the text at `Place` in the
+// domain name system, with its parts joined, and `now` the time in seconds
+// since 1970.
+fn Verify(
+    mail Mail,
+    signature Signature,
+    record String,
+    now u64
+) Result<void, Error> {
+    if isOver(signature, now) return .Err(.Expired)
+    const isSame = isBodySame(mail, signature) else reason {
+        return .Err(reason)
+    }
+    if !isSame return .Err(.BodyChanged)
+    const key = readRecord(record, signature) else reason {
+        return .Err(reason)
+    }
+    const data = signedPart(mail, signature)
+    if !isSigned(key, data, signature) return .Err(.HeadersChanged)
+    .Ok
+}
+
+fn isSigned(
+    key pubkey.PublicKey,
+    data octets.Octets,
+    one Signature
+) bool {
+    // Ed25519 signs the digest here, as RFC 8463 asks.
+    if one.isEd return key.Verify(.EdDSA, digest(data), one.value)
+    key.Verify(.RSA256, data, one.value)
+}

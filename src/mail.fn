@@ -1,0 +1,149 @@
+package dkim
+
+import octets
+import std.text
+import vec
+
+// A message, taken apart to look at its signatures.
+struct Mail {
+    // Holds every header with its folds, without the last CR and LF.
+    fields vec.Vec<octets.Octets>
+    body octets.Octets
+    // Holds the places of the signatures among the headers.
+    marks vec.Vec<usize>
+
+    // Counts the signatures. The newest is the first.
+    fn Len(self) usize {
+        self.marks.Len()
+    }
+
+    // Reads the signature at a position.
+    fn Signature(self, index usize) Result<Signature, Error> {
+        const place = self.marks.At(index, sameSize) else {
+            return .Err(.Damaged)
+        }
+        readSignature(self.field(place))
+    }
+
+    fn field(self, place usize) octets.Octets {
+        const out = self.fields.At(place, copiedField) else {
+            panic("no such header")
+        }
+        out
+    }
+
+    // Writes the named headers in their form. A name that is there twice takes
+    // the last header first and then the one above it, and a name without a
+    // header left adds nothing.
+    fn chosen(
+        self,
+        wanted vec.Vec<String>,
+        isRelaxed bool
+    ) octets.Octets {
+        var out = octets.New()
+        var used = vec.New<bool>()
+        var at usize = 0
+        while at < self.fields.Len() {
+            used.Push(false)
+            at += 1
+        }
+        at = 0
+        while at < wanted.Len() {
+            const name = wanted.At(at, text.Copy) else {
+                return out
+            }
+            self.addLast(&out, &used, name, isRelaxed)
+            at += 1
+        }
+        out
+    }
+
+    fn addLast(
+        self,
+        &into octets.Octets,
+        &used vec.Vec<bool>,
+        name String,
+        isRelaxed bool
+    ) void {
+        var at = self.fields.Len()
+        while at > 0 {
+            at -= 1
+            const taken = used.At(at, sameBool) else {
+                return
+            }
+            const field = self.field(at)
+            if !taken && text.Equal(nameOf(field), name) {
+                used.Put(at, true)
+                into.Add(headerForm(field, isRelaxed))
+                into.PushBig(0x0D0A, 2)
+                return
+            }
+        }
+    }
+
+    fn count(self, name String) usize {
+        var out usize = 0
+        self.fields.Each(fn(at usize, one octets.Octets) void capture(
+                &out,
+                name
+            ) {
+                if text.Equal(nameOf(one), name) {
+                    out += 1
+                }
+            })
+        out
+    }
+}
+
+fn sameBool(value bool) bool {
+    value
+}
+
+fn sameSize(value usize) usize {
+    value
+}
+
+fn copiedField(value octets.Octets) octets.Octets {
+    value.Copy()
+}
+
+fn headerForm(field octets.Octets, isRelaxed bool) octets.Octets {
+    if isRelaxed return relaxedHeader(field)
+    field.Copy()
+}
+
+// Returns the name of a header in small letters.
+fn nameOf(field octets.Octets) String {
+    const colon = field.Find(58, 0) else {
+        return ""
+    }
+    lower(textOf(trimmed(field.Part(0, colon))))
+}
+
+// Takes a message apart. Lines may end with LF alone, as in files.
+fn Read(message octets.Octets) Mail {
+    const data = withLineEnds(message)
+    var out = Mail {
+        fields = vec.New<octets.Octets>()
+        body = octets.New()
+        marks = vec.New<usize>()
+    }
+    var start usize = 0
+    while start < data.Len() {
+        var end = lineEnd(data, start)
+        if data.At(start) == 13 {
+            out.body = data.Part(end, data.Len())
+            return out
+        }
+        while end < data.Len() && isSpace(data.At(end)) {
+            end = lineEnd(data, end)
+        }
+        const field = data.Part(start, contentEnd(data, start, end))
+        if text.Equal(nameOf(field), "dkim-signature") {
+            out.marks.Push(out.fields.Len())
+        }
+        out.fields.Push($field)
+        start = end
+    }
+    out
+}

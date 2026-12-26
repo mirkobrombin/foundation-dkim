@@ -1,0 +1,25 @@
+package dkim
+
+// Tells why a signature does not count.
+enum Error {
+    // The signature cannot be read, or lacks something it must have.
+    Damaged
+    // The signature is of a kind that is unknown or no longer safe, such as
+    // one with SHA-1.
+    Unsupported
+    // The time of the signature is over.
+    Expired
+    // The signature covers only the start of the body, so that anybody could
+    // have added to it.
+    Partial
+    // The body was changed on the way.
+    BodyChanged
+    // The headers were changed on the way, or the key is another one.
+    HeadersChanged
+    // The record with the key cannot be read.
+    BadRecord
+    // The domain took the key back.
+    Revoked
+    // The record does not allow its key for this signature.
+    Forbidden
+}

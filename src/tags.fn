@@ -1,0 +1,169 @@
+package dkim
+
+import octets
+import std.parse
+import std.text
+import vec
+
+// One name with its value in a signature or a record.
+struct tag {
+    name String
+    value String
+}
+
+struct tags {
+    list vec.Vec<tag>
+
+    fn get(self, name String) Option<String> {
+        var at usize = 0
+        while at < self.list.Len() {
+            const one = self.list.At(at, copied) else {
+                return .None
+            }
+            if text.Equal(one.name, name) return .Some(text.Copy(one.value))
+            at += 1
+        }
+        .None
+    }
+
+    fn or(self, name String, other String) String {
+        const found = self.get(name) else {
+            return text.Copy(other)
+        }
+        found
+    }
+}
+
+fn copied(one tag) tag {
+    tag { name = text.Copy(one.name) value = text.Copy(one.value) }
+}
+
+// Reads `name=value` parts with semicolons between them. Nothing comes back
+// when a part has no name or a name is there twice.
+fn readTags(data octets.Octets) Option<tags> {
+    var out = tags { list = vec.New<tag>() }
+    var start usize = 0
+    while start < data.Len() {
+        const end = data.Find(59, start) else {
+            if !addTag(&out, data, start, data.Len()) return .None
+            return .Some(out)
+        }
+        if !addTag(&out, data, start, end) return .None
+        start = end + 1
+    }
+    .Some(out)
+}
+
+fn addTag(
+    &into tags,
+    data octets.Octets,
+    start usize,
+    end usize
+) bool {
+    const part = trimmed(data.Part(start, end))
+    // Nothing but blanks may follow the last semicolon.
+    if part.IsEmpty() return end == data.Len()
+    const middle = part.Find(61, 0) else {
+        return false
+    }
+    const name = trimmed(part.Part(0, middle)).Text() else {
+        return false
+    }
+    const value = trimmed(part.Part(middle + 1, part.Len())).Text() else {
+        return false
+    }
+    if text.IsEmpty(name) || into.get(name).IsSome() return false
+    into.list.Push(tag { name = name value = value })
+    true
+}
+
+fn isBlank(code u64) bool {
+    code == 32 || code == 9 || code == 13 || code == 10
+}
+
+fn trimmed(data octets.Octets) octets.Octets {
+    var start usize = 0
+    var end = data.Len()
+    while start < end && isBlank(data.At(start)) {
+        start += 1
+    }
+    while end > start && isBlank(data.At(end - 1)) {
+        end -= 1
+    }
+    data.Part(start, end)
+}
+
+// Drops every blank, for values that may be folded anywhere.
+fn joined(words String) String {
+    const data = octets.FromText(words)
+    var out = octets.New()
+    var at usize = 0
+    while at < data.Len() {
+        if !isBlank(data.At(at)) {
+            out.Push(data.At(at))
+        }
+        at += 1
+    }
+    textOf(out)
+}
+
+fn lower(words String) String {
+    var data = octets.FromText(words)
+    var at usize = 0
+    while at < data.Len() {
+        data.Set(at, smallOf(data.At(at)))
+        at += 1
+    }
+    textOf(data)
+}
+
+fn smallOf(code u64) u64 {
+    if code >= 65 && code <= 90 return code + 32
+    code
+}
+
+fn textOf(data octets.Octets) String {
+    const out = data.Text() else {
+        return ""
+    }
+    out
+}
+
+// Takes a list with colons apart, without blanks and in small letters.
+fn names(value String) vec.Vec<String> {
+    const data = octets.FromText(lower(joined(value)))
+    var out = vec.New<String>()
+    var start usize = 0
+    while start <= data.Len() {
+        const end = data.Find(58, start) else {
+            out.Push(textOf(data.Part(start, data.Len())))
+            return out
+        }
+        out.Push(textOf(data.Part(start, end)))
+        start = end + 1
+    }
+    out
+}
+
+fn has(list vec.Vec<String>, wanted String) bool {
+    var at usize = 0
+    while at < list.Len() {
+        const one = list.At(at, text.Copy) else {
+            return false
+        }
+        if text.Equal(one, wanted) return true
+        at += 1
+    }
+    false
+}
+
+// Reads a number that may be missing. Damaged ones give the outer nothing.
+fn numberOf(from tags, name String) Option<Option<u64>> {
+    const value = from.get(name) else {
+        return .Some(.None)
+    }
+    const number = parse.U64(value) else {
+        return .None
+    }
+    .Some(.Some(number))
+}

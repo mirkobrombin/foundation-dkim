@@ -1,0 +1,160 @@
+package dkim
+
+import basex
+import octets
+import pubkey
+import std.format
+import std.text
+import vec
+
+// Signs messages for a domain.
+struct Signer {
+    // Holds the domain that answers for the messages.
+    Domain String
+    // Holds the name of the key.
+    Selector String
+    // Holds the key, of RSA or Ed25519.
+    Key pubkey.PrivateKey
+    // Holds the names of the headers to sign when a message has them.
+    Headers vec.Vec<String>
+    // Holds for how many seconds a signature counts, or zero for ever.
+    Lifetime u64
+
+    // Returns the header to put before the message, with its line end. `now`
+    // is the time in seconds since 1970. Refuses a message without `From`.
+    fn Sign(
+        self,
+        message octets.Octets,
+        now u64
+    ) Result<octets.Octets, String> {
+        const mail = Read(message)
+        if mail.count("from") == 0 return .Err("the message has no From")
+        const kind = self.Key.Kind()
+        if kind != .RSA && kind != .Ed25519 {
+            return .Err("mail knows keys of RSA and Ed25519 only")
+        }
+        const wanted = self.present(mail)
+        const head = self.head(mail, wanted, now)
+        var data = mail.chosen(wanted, true)
+        data.Add(relaxedHeader(head))
+        const value = signed(self.Key, data) else reason {
+            return .Err(reason)
+        }
+        var out = head.Copy()
+        addFolded(&out, basex.Encode(value, .Base64))
+        out.PushBig(0x0D0A, 2)
+        .Ok(out)
+    }
+
+    // Names every header as often as the message has it. `From` comes once
+    // more, so that nobody can add another one.
+    fn present(self, mail Mail) vec.Vec<String> {
+        var out = vec.New<String>()
+        self.Headers.Each(fn(at usize, one String) void capture(&out, mail) {
+            const name = lower(one)
+            var left = mail.count(name)
+            while left > 0 {
+                out.Push(text.Copy(name))
+                left -= 1
+            }
+        })
+        if !has(out, "from") {
+            out.Push("from")
+        }
+        out.Push("from")
+        out
+    }
+
+    fn head(self, mail Mail, wanted vec.Vec<String>, now u64) octets.Octets {
+        const isEd = self.Key.Kind() == .Ed25519
+        const method = "ed25519" if isEd else "rsa"
+        var out = octets.FromText(
+            "DKIM-Signature: v=1; a=" + method + "-sha256; c=relaxed/relaxed;"
+        )
+        addFold(&out, "d=" + self.Domain + "; s=" + self.Selector + ";")
+        var times = "t=" + format.U64(now) + ";"
+        if self.Lifetime > 0 {
+            times += " x=" + format.U64(now + self.Lifetime) + ";"
+        }
+        addFold(&out, times)
+        out.AddText("\r\n\th=")
+        addNames(&out, wanted)
+        const hash = digest(bodyForm(mail.body, true))
+        addFold(&out, "bh=" + basex.Encode(hash, .Base64) + ";")
+        addFold(&out, "b=")
+        out
+    }
+}
+
+fn signed(
+    key pubkey.PrivateKey,
+    data octets.Octets
+) Result<octets.Octets, String> {
+    if key.Kind() == .Ed25519 return key.Sign(.EdDSA, digest(data))
+    key.Sign(.RSA256, data)
+}
+
+fn addFold(&into octets.Octets, words String) void {
+    into.AddText("\r\n\t" + words)
+}
+
+// Adds names with colons between them, on lines of a fair length.
+fn addNames(&into octets.Octets, wanted vec.Vec<String>) void {
+    var width usize = 0
+    var at usize = 0
+    while at < wanted.Len() {
+        const name = wanted.At(at, text.Copy) else {
+            return
+        }
+        if at > 0 {
+            into.Push(58)
+        }
+        if width > 55 {
+            into.AddText("\r\n\t ")
+            width = 0
+        }
+        into.AddText(name)
+        width += usize.From(text.ByteLen(name)) + 1
+        at += 1
+    }
+    into.Push(59)
+}
+
+fn addFolded(&into octets.Octets, words String) void {
+    const data = octets.FromText(words)
+    var at usize = 0
+    while at < data.Len() {
+        const left = data.Len() - at
+        const size = left if left < 70 else 70
+        if at > 0 {
+            into.AddText("\r\n\t ")
+        }
+        into.AddPart(data, at, at + size)
+        at += size
+    }
+}
+
+// Makes a signer that signs the headers that matter to readers.
+fn NewSigner(
+    domain String,
+    selector String,
+    $key pubkey.PrivateKey
+) Signer {
+    var headers = vec.New<String>()
+    const usual = [
+        "from", "to", "cc", "subject", "date", "reply-to", "message-id",
+        "in-reply-to", "references", "mime-version", "content-type",
+        "content-transfer-encoding", "list-id", "list-unsubscribe",
+        "list-unsubscribe-post"
+    ]
+    for name in usual {
+        headers.Push(text.Copy(name))
+    }
+    Signer {
+        Domain = lower(domain)
+        Selector = text.Copy(selector)
+        Key = key
+        Headers = headers
+        Lifetime = 0
+    }
+}

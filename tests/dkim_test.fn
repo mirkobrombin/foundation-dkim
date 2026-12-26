@@ -1,0 +1,205 @@
+package dkim
+
+import basex
+import octets
+import pubkey
+import std.fs
+import std.text
+import vec
+
+fn content(name String) String {
+    const out = fs.ReadTextSync("testdata/" + name, 4194304) else {
+        panic("cannot read " + name)
+    }
+    out
+}
+
+fn split(line String, mark u64) vec.Vec<String> {
+    const data = octets.FromText(line)
+    var out = vec.New<String>()
+    var start usize = 0
+    while start < data.Len() {
+        const end = data.Find(mark, start) else {
+            out.Push(textOf(data.Part(start, data.Len())))
+            return out
+        }
+        out.Push(textOf(data.Part(start, end)))
+        start = end + 1
+    }
+    out
+}
+
+fn cell(list vec.Vec<String>, at usize) String {
+    const out = list.At(at, text.Copy) else {
+        panic("cell")
+    }
+    out
+}
+
+fn nameOfError(reason Error) String {
+    match reason {
+        Damaged: "damaged"
+        Unsupported: "unsupported"
+        Expired: "expired"
+        Partial: "partial"
+        BodyChanged: "body"
+        HeadersChanged: "headers"
+        BadRecord: "record"
+        Revoked: "revoked"
+        Forbidden: "forbidden"
+    }
+}
+
+fn result(message octets.Octets, at usize, record String, now u64) String {
+    const mail = Read(message)
+    const one = mail.Signature(at) else reason {
+        return nameOfError(reason)
+    }
+    Verify(mail, one, record, now) else reason {
+        return nameOfError(reason)
+    }
+    "fine"
+}
+
+test "the verdicts are right for messages signed by others" {
+    const lines = split(content("cases.txt"), 10)
+    var at usize = 0
+    while at < lines.Len() {
+        const cells = split(cell(lines, at), 32)
+        const record = textOf(blanks(octets.FromText(cell(cells, 1))))
+        const message = basex.Decode(cell(cells, 2), .Base64) else {
+            panic("base64")
+        }
+        const got = result(message, 0, record, 1800000000)
+        if got != cell(cells, 0) {
+            panic(got + " and not " + cell(cells, 0) + ": " + textOf(message))
+        }
+        at += 1
+    }
+    expect(at == 101)
+}
+
+fn blanks(data octets.Octets) octets.Octets {
+    var out = data.Copy()
+    var at usize = 0
+    while at < out.Len() {
+        if out.At(at) == 126 {
+            out.Set(at, 32)
+        }
+        at += 1
+    }
+    out
+}
+
+test "one message can have two signatures" {
+    const message = octets.FromText(content("twice.txt"))
+    const ed = "v=DKIM1; k=ed25519; " +
+        "p=11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo="
+    const mail = Read(message)
+    expect(mail.Len() == 2)
+    const first = mail.Signature(0) else {
+        panic("signature")
+    }
+    expect(first.Place() == "brisbane._domainkey.football.example.com")
+    expect(result(message, 0, ed, 1800000000) == "fine")
+    const rsa = "v=DKIM1; g=*; k=rsa; p=" +
+        "MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQDkHlOQoBTzWRiGs5V6NpP3" +
+        "idY6Wk08a5qhdR6wy5bdOKb2jLQiY/J16JYi0Qvx/byYzCNb3W91y3FutACD" +
+        "fzwQ/BC/e/8uBsCR+yz1Lxj+PL6lHvqMKrM3rG4hstT5QjvHO9PzoxZyVYLz" +
+        "BfO2EeC3Ip3G+2kryOTIKT+l/K4w3QIDAQAB"
+    expect(result(message, 1, rsa, 1800000000) == "fine")
+}
+
+fn letter() octets.Octets {
+    octets.FromText(
+        "From: Ann <ann@example.org>\r\nTo: bob@example.net\r\n" +
+        "Subject: Two  words\r\nX-Other: 1\r\n\r\nHello\r\n"
+    )
+}
+
+fn mailBy(signer Signer) octets.Octets {
+    const head = signer.Sign(letter(), 1000) else reason {
+        panic(reason)
+    }
+    var out = head.Copy()
+    out.Add(letter())
+    out
+}
+
+fn signedBy(kind pubkey.Kind, lifetime u64) void {
+    const key = pubkey.NewKey(kind) else {
+        panic("key")
+    }
+    const record = Record(key.Public()) else {
+        panic("record")
+    }
+    var signer = NewSigner("Example.org", "may", $key)
+    signer.Lifetime = lifetime
+    const message = mailBy(signer)
+    expect(result(message, 0, record, 1099) == "fine")
+    const late = result(message, 0, record, 1100)
+    expect(late == "expired" if lifetime == 100 else late == "fine")
+    // A second sender would fool readers, so it breaks the signature.
+    var other = octets.FromText("From: eve@example.com\r\n")
+    other.Add(message)
+    expect(result(other, 0, record, 1099) == "headers")
+}
+
+test "own signatures are good until their end" {
+    signedBy(.RSA, 100)
+    signedBy(.RSA, 0)
+    signedBy(.Ed25519, 100)
+    signedBy(.Ed25519, 0)
+}
+
+test "a signature tells who made it" {
+    const key = pubkey.NewKey(.Ed25519) else {
+        panic("key")
+    }
+    const signer = NewSigner("example.org", "may", $key)
+    const message = mailBy(signer)
+    const one = Read(message).Signature(0) else {
+        panic("signature")
+    }
+    expect(one.Place() == "may._domainkey.example.org")
+    expect(one.Identity == "@example.org" && one.Expires.IsNone())
+    const made = one.Time else {
+        panic("time")
+    }
+    expect(made == 1000)
+    expect(has(one.Headers, "subject") && !has(one.Headers, "x-other"))
+}
+
+test "what cannot be signed is refused" {
+    const curve = pubkey.NewKey(.P256) else {
+        panic("key")
+    }
+    expect(Record(curve.Public()).IsNone())
+    const wrong = NewSigner("example.org", "may", $curve)
+    const first = refusal(wrong, letter())
+    expect(first == "mail knows keys of RSA and Ed25519 only")
+    const key = pubkey.NewKey(.Ed25519) else {
+        panic("key")
+    }
+    const signer = NewSigner("example.org", "may", $key)
+    const nobody = octets.FromText("To: a@b.org\r\n\r\nHi")
+    expect(refusal(signer, nobody) == "the message has no From")
+}
+
+fn refusal(signer Signer, message octets.Octets) String {
+    match signer.Sign(message, 0) {
+        Ok(head): textOf(head)
+        Err(reason): reason
+    }
+}
+
+test "messages without signatures or sense do no harm" {
+    const odd = ["", "\r\n", "no colon", "a: b", "\r", ":", "DKIM-Signature:"]
+    for words in odd {
+        const mail = Read(octets.FromText(words))
+        match mail.Signature(0) {
+            Ok(one): panic("read a signature by " + one.Domain)
+            Err(reason): expect(nameOfError(reason) == "damaged")
+        }
+    }
+}

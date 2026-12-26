@@ -1,0 +1,70 @@
+package dkim
+
+import basex
+import octets
+import pubkey
+import std.text
+
+// Reads the key of a record that must allow a signature.
+fn readRecord(
+    record String,
+    one Signature
+) Result<pubkey.PublicKey, Error> {
+    const read = readTags(octets.FromText(record)) else {
+        return .Err(.BadRecord)
+    }
+    if read.or("v", "DKIM1") != "DKIM1" return .Err(.BadRecord)
+    const value = read.get("p") else {
+        return .Err(.BadRecord)
+    }
+    if text.IsEmpty(value) return .Err(.Revoked)
+    if !isAllowed(read, one) return .Err(.Forbidden)
+    const key = keyOf(bytesOf(value), one.isEd) else {
+        return .Err(.BadRecord)
+    }
+    .Ok(key)
+}
+
+fn isAllowed(read tags, one Signature) bool {
+    const kind = "ed25519" if one.isEd else "rsa"
+    if lower(read.or("k", "rsa")) != kind return false
+    if !has(names(read.or("h", "sha256")), "sha256") return false
+    const uses = names(read.or("s", "*"))
+    if !has(uses, "*") && !has(uses, "email") return false
+    // With this mark no part of the domain may sign for itself.
+    if !has(names(read.or("t", "")), "s") return true
+    const host = hostOf(one.Identity) else {
+        return false
+    }
+    text.Equal(host, one.Domain)
+}
+
+fn keyOf(data octets.Octets, isEd bool) Option<pubkey.PublicKey> {
+    if isEd {
+        const point = pubkey.Point { X = data.Copy() Y = octets.New() }
+        const short = pubkey.FromPoint(.Ed25519, point) else {
+            return .None
+        }
+        return .Some(short)
+    }
+    const long = pubkey.ReadPublic(data) else {
+        return .None
+    }
+    // Shorter keys can be broken, as RFC 8301 says.
+    if long.Kind != .RSA || long.Bits < 1024 return .None
+    .Some(long)
+}
+
+// Returns the text to publish for a key, or nothing when mail has no use for
+// its kind: RSA and Ed25519 are fine.
+fn Record(key pubkey.PublicKey) Option<String> {
+    if key.Kind == .RSA {
+        const whole = basex.Encode(key.DER(), .Base64)
+        return .Some("v=DKIM1; k=rsa; p=" + whole)
+    }
+    if key.Kind != .Ed25519 return .None
+    const point = key.Point() else {
+        return .None
+    }
+    .Some("v=DKIM1; k=ed25519; p=" + basex.Encode(point.X, .Base64))
+}

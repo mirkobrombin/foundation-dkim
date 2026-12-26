@@ -1,0 +1,136 @@
+package dkim
+
+import octets
+
+// Ends every line with CR and LF, as mail does on its way. Files often have
+// the LF alone.
+fn withLineEnds(data octets.Octets) octets.Octets {
+    var out = octets.New()
+    var start usize = 0
+    while start < data.Len() {
+        const end = data.Find(10, start) else {
+            out.AddPart(data, start, data.Len())
+            return out
+        }
+        var last = end
+        if last > start && data.At(last - 1) == 13 {
+            last -= 1
+        }
+        out.AddPart(data, start, last)
+        out.PushBig(0x0D0A, 2)
+        start = end + 1
+    }
+    out
+}
+
+// Finds the end of the line that starts at a position, past its CR and LF.
+fn lineEnd(data octets.Octets, start usize) usize {
+    const end = data.Find(10, start) else {
+        return data.Len()
+    }
+    end + 1
+}
+
+fn isSpace(code u64) bool {
+    code == 32 || code == 9
+}
+
+// Writes a header in the relaxed form: a small name, no folds, and one space
+// for every run of them.
+fn relaxedHeader(field octets.Octets) octets.Octets {
+    const colon = field.Find(58, 0) else {
+        return field.Copy()
+    }
+    var out = octets.New()
+    const name = trimmed(field.Part(0, colon))
+    var at usize = 0
+    while at < name.Len() {
+        out.Push(smallOf(name.At(at)))
+        at += 1
+    }
+    out.Push(58)
+    addSqueezed(&out, trimmed(field.Part(colon + 1, field.Len())))
+    out
+}
+
+// Adds bytes with one space for every run of blanks and folds.
+fn addSqueezed(&into octets.Octets, value octets.Octets) void {
+    var wasBlank = false
+    var at usize = 0
+    while at < value.Len() {
+        const code = value.At(at)
+        const blank = isBlank(code)
+        if !blank {
+            into.Push(code)
+        } else {
+            addSpace(&into, !wasBlank)
+        }
+        wasBlank = blank
+        at += 1
+    }
+}
+
+// Writes the body in one of the two forms, with the empty lines at the end
+// gone.
+fn bodyForm(body octets.Octets, isRelaxed bool) octets.Octets {
+    var out = octets.New()
+    // Holds where the last line with something in it ends.
+    var kept usize = 0
+    var start usize = 0
+    while start < body.Len() {
+        const end = lineEnd(body, start)
+        const before = out.Len()
+        addLine(&out, body, start, contentEnd(body, start, end), isRelaxed)
+        if out.Len() > before {
+            out.PushBig(0x0D0A, 2)
+            kept = out.Len()
+        } else {
+            out.PushBig(0x0D0A, 2)
+        }
+        start = end
+    }
+    out.Resize(kept, 0)
+    // The simple form of nothing is one empty line.
+    if kept == 0 && !isRelaxed {
+        out.PushBig(0x0D0A, 2)
+    }
+    out
+}
+
+fn contentEnd(body octets.Octets, start usize, end usize) usize {
+    if end >= start + 2 && body.At(end - 1) == 10 return end - 2
+    end
+}
+
+fn addLine(
+    &into octets.Octets,
+    body octets.Octets,
+    start usize,
+    end usize,
+    isRelaxed bool
+) void {
+    if !isRelaxed {
+        into.AddPart(body, start, end)
+        return
+    }
+    var last = end
+    while last > start && isSpace(body.At(last - 1)) {
+        last -= 1
+    }
+    var at = start
+    while at < last {
+        const code = body.At(at)
+        if !isSpace(code) {
+            into.Push(code)
+        } else {
+            addSpace(&into, at == start || !isSpace(body.At(at - 1)))
+        }
+        at += 1
+    }
+}
+
+fn addSpace(&into octets.Octets, isFirst bool) void {
+    if isFirst {
+        into.Push(32)
+    }
+}
